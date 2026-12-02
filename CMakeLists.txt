@@ -56,8 +56,6 @@ add_executable(agentinferkv_prefix_scan tools/prefix_scan.cpp)
 target_link_libraries(agentinferkv_prefix_scan PRIVATE agentinferkv_core)
 
 # 最小 HTTP 服务（把外部请求接到控制面）
-add_executable(agentinferkv_http tools/http_server.cpp)
-target_link_libraries(agentinferkv_http PRIVATE agentinferkv_core)
 target_link_libraries(agentinferkv_kvcell_demo PRIVATE agentinferkv_core)
 target_link_libraries(agentinferkv_experiment1 PRIVATE agentinferkv_core)
 target_compile_options(agentinferkv_experiment1 PRIVATE -Wall -Wextra -Wpedantic)
@@ -156,10 +154,6 @@ if(USE_LLAMA_CPP)
     BUILD_RPATH   "${LLAMA_ROOT}/build/bin"
     INSTALL_RPATH "${LLAMA_ROOT}/build/bin"
   )
-
-  # 标定工具：真实 GPU 上测 Prefill/Decode 耗时，供 SimulatedExecutor 拟合
-  add_executable(agentinferkv_calibrate tools/calibrate_executor.cpp)
-  target_link_libraries(agentinferkv_calibrate PRIVATE agentinferkv_llama)
 
   # 让运行时自动找到 .so，不用手动 LD_LIBRARY_PATH
   set_target_properties(agentinferkv_demo_real PROPERTIES

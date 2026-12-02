@@ -212,8 +212,6 @@ LRU）→ 如果 llama.cpp 和模型都在，跑实验 3（真实 GPU，3 次取
 **不是在代码里拍的**，而是在真实 GPU 上实测后拟合出来的：
 
 ```
-工具：tools/calibrate_executor.cpp     ← 真实跑 llama.cpp，测不同 prompt 长度的耗时
-拟合：tools/fit_executor_config.py     ← 对 (tokens, prefill_ms) 做最小二乘
 ```
 
 **方法**：prompt 长度取 11 / 41 / 81 / 161 / 321 token，每个长度重复 9 次取中位数，
@@ -484,7 +482,7 @@ block table 故意打乱（例如 `7 5 4 0`），两版 attention 输出完全�
 | 3 | 块表没落到物理 cell | 新增 `tools/kv_cell_demo.cpp`：自管 cell 池，`block i → cells [i*16, i*16+16)` | `cell_reuse_verified=yes`；超额分配返回 0 块（全有或全无） |
 | 4 | trace 是模板拼的 | 新增 `--corpus=bench/corpus.txt`（183 行真实文本），长度分布仍受控 | 可复现：`--seed` 固定 |
 | 5 | 没有真 continuous batching | 新增 `--sync-batch` 开关，对比"整批等最慢" vs "各自等自己" | 0.5B 上差异低于噪声（decode 上下文项约 1µs/token），结论：本项目 batching 影响可忽略 |
-| 6 | 没有对外服务 | 新增 `tools/http_server.cpp`（`POST /v1/completions`） | `curl` 返回 `{"completed":1,"ttft_ms":5.6,"tokens":8}` |
+| 6 | 没有对外服务 | 新增 `tools/serving_real.cpp`（`POST /v1/completions`，真实模型） | `curl` 返回生成文本与 TTFT |
 
 **保留进度为什么有效（反直觉的地方）**：
 丢掉进度重算 = 重算 prompt + 重新逐 token 生成；保留进度 = 一次 prefill(prompt+generated)。
