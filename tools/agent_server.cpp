@@ -131,6 +131,32 @@ namespace
         return s.substr(0, n);
     }
 
+
+    // 模型按 token 解出来的字节流可能截断在多字节字符中间，转 JSON 前先清洗
+    std::string SanitizeUtf8(const std::string& in)
+    {
+        std::string out;
+        out.reserve(in.size());
+        for (std::size_t i = 0; i < in.size();)
+        {
+            const unsigned char c = static_cast<unsigned char>(in[i]);
+            std::size_t n = 0;
+            if (c < 0x80) n = 1;
+            else if ((c & 0xE0) == 0xC0) n = 2;
+            else if ((c & 0xF0) == 0xE0) n = 3;
+            else if ((c & 0xF8) == 0xF0) n = 4;
+            else { ++i; continue; }                    // 非法起始字节，丢掉
+            if (i + n > in.size()) break;              // 末尾残缺，丢掉
+            bool ok = true;
+            for (std::size_t k = 1; k < n; ++k)
+                if ((static_cast<unsigned char>(in[i + k]) & 0xC0) != 0x80) { ok = false; break; }
+            if (!ok) { ++i; continue; }
+            out.append(in, i, n);
+            i += n;
+        }
+        return out;
+    }
+
     // ---------- 工具 ----------
     struct ToolResult { bool ok = false; std::string text; };
 
@@ -322,7 +348,8 @@ int main(int argc, char** argv)
 
             for (int round = 0; round < rounds_max; ++round)
             {
-                const std::string prompt = convo + "问题：" + q + "\n下一步：";
+                // /no_think：该模型是推理模型，加这个后缀会关掉思考，直接给一行结果
+                const std::string prompt = convo + "问题：" + q + "\n下一步： /no_think";
                 const std::string req = std::string(kFind) + JsonEsc(prompt) + kMid + "256}";
                 const auto up = HttpPost(host, upstream_port, "/v1/completions", req);
                 const std::string out = up.ok ? JsonStr(up.body, "text") : "";
@@ -330,7 +357,9 @@ int main(int argc, char** argv)
 
                 if (trace.size() > 1) trace += ",";
                 // 模型没给出可用指令时，用关键词兜底（这类小模型指令遵循不稳）
-                if (!st.is_tool && st.answer.find("TOOL:") == std::string::npos)
+                const bool bad_answer = st.answer.empty() || st.answer.size() > 120 ||
+                                        st.answer.find("TOOL:") != std::string::npos;
+                if (!st.is_tool && bad_answer)
                 {
                     const bool wants_calc = q.find("字节") != std::string::npos ||
                                             q.find("B/token") != std::string::npos;
@@ -338,20 +367,22 @@ int main(int argc, char** argv)
                     st.tool = wants_calc ? "calc_kv_bytes" : "search_docs";
                     if (wants_calc)
                     {
-                        // 从问题里抽 4 个数字；抽不到就用 0.5B 的形状
-                        std::vector<long long> nums;
-                        long long cur = 0; bool has = false;
-                        for (char c : q)
-                        {
-                            if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); has = true; }
-                            else if (has) { nums.push_back(cur); cur = 0; has = false; }
-                        }
-                        if (has) nums.push_back(cur);
-                        std::vector<std::string> a;
-                        if (nums.size() >= 4)
-                            for (int k = 0; k < 4; ++k) a.push_back(std::to_string(nums[static_cast<std::size_t>(k)]));
-                        else { a = {"24", "2", "64", "2"}; }
-                        st.args = a;
+                        // 按"X 层 / X 头 / X 维"取参，避免把 7B、fp16 里的数字当成层数
+                        auto pick = [&](const char* suffix, long long fallback) -> long long {
+                            const std::string suf(suffix);
+                            const auto pos = q.find(suf);
+                            if (pos == std::string::npos) return fallback;
+                            std::size_t b = pos;
+                            while (b > 0 && q[b - 1] >= '0' && q[b - 1] <= '9') --b;
+                            if (b == pos) return fallback;
+                            return std::atoll(q.substr(b, pos - b).c_str());
+                        };
+                        const long long layers = pick("层", 24);
+                        const long long heads = pick("头", 2);
+                        const long long dim = pick("维", 64);
+                        const long long bytes = (q.find("q8") != std::string::npos) ? 1 : 2;
+                        st.args = {std::to_string(layers), std::to_string(heads),
+                                   std::to_string(dim), std::to_string(bytes)};
                     }
                     else
                     {
@@ -388,7 +419,7 @@ int main(int argc, char** argv)
                 if (hist.size() > 3) hist.erase(hist.begin());
             }
 
-            resp = "{\"answer\":\"" + JsonEsc(final_answer) + "\",\"trace\":" + trace + "}\n";
+            resp = "{\"answer\":\"" + JsonEsc(SanitizeUtf8(final_answer)) + "\",\"trace\":" + trace + "}\n";
         }
 
         char header[192];
