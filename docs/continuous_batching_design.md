@@ -143,7 +143,7 @@ struct BatchCostModel {
 
 没有这个模型，chunked prefill 只能证明"实现正确"，证明不了"性能更好"。
 
-**面试怎么说（诚实版）**：
+**怎么解释**：
 > "我实现了分片 prefill 的调度，但在我的模拟器里没测出差异——因为执行器成本是按请求记的，
 > 没有共享算力预算。要量化收益，得先引入全局 batch token 预算，这样长 prefill 才会挤占 decode。"
 

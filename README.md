@@ -1,38 +1,3 @@
-## 当前复现口径（2026-11）
-
-- 前缀命中：块查询 **1793/1797（99.8%）**，复用 5200 token（100 请求，0.5B）
-- C/A/B p50：**4.4 / 4.4 / 3.6 ms**（B 仅 42 个有效 TTFT 样本，不能当严格对比）
-- KV 量化：12288 → 6144 B/token（-50%）；短样本 digest 一致，100 请求会分叉
-- 抢占：8 块池 self **6/6、抢占 4 次**；victim 2/6
-- 内存写入：73.44 → 25.94 MB（-64.7%）
-
-> 下文 8.1/7.0/4.6ms、4/6、9 次是早期版本（取消策略）的历史数据，保留用于对照。
-
-## KV 量化（`--kv-type=f16|q8_0|q4_0`）
-
-只改 KV 的存储精度，权重仍是模型文件里的 Q4：q8_0 每元素 1 字节（fp16 的一半），
-q4_0 约 0.5 字节。`ModelConfig::KvBytesPerToken()` 会同步调整，块池容量/预算估算保持一致。
-
-实测（Qwen2.5-0.5B Q4_K_M，2 请求 / max_new=2 / --no-reuse）：
-
-| kv-type | kv_bytes_per_token | token_digest | TTFT p50 |
-|---|---|---|---|
-| f16 | 12288 | r1/r2 一致 | 8.5 ms |
-| q8_0 | 6144（-50%） | r1/r2 一致 | 9.4 ms |
-
-边界：样本小（2 请求、短 prompt），只能证明"可运行且本次输出一致"；
-长上下文/大批量下的精度差异需要用 `--verify-reuse` 或更大样本单独测，不能外推。
-
-## running 预留（避免 decode 扩块被新请求抢走）
-
-`SimulationLoop` 在调度前先看每个 running 请求"下一步 decode 是否跨块"
-（`IBlockSpaceManager::NeedsBlockForNextToken`）；需要则从预算里预留 1 块，
-再拿剩余预算接纳 waiting。`BlockBudget::reserved_for_running` 记录预留数。
-
-- 收益：decode 不会因为新请求占满池子而 `AppendToken` 失败、触发抢占抖动。
-- 边界：只预留"跨块的那一步"；若空闲块少于预留数，仍走抢占兜底。
-- 测试：`tests/test_running_reservation.cpp`（预留时拒绝大请求、不预留时准入）。
-
 # AgentInferKV
 
 C++17 实现的 LLM 推理调度与 KV Cache 管理控制平面原型。参照 vLLM V1 的 Scheduler /
@@ -72,6 +37,41 @@ curl -s -X POST http://127.0.0.1:18081/v1/completions \
 实测（0.5B / 4060 / WSL2）：**冷启动首次 ttft 67ms，预热后 3–5ms**；4 并发 334ms 全部完成。
 注意：预热收益来自 CUDA graph 与首次 decode 的固定开销，**不是前缀复用**——执行面 seq_cp 复用默认关闭（长前缀下与完整 prefill 输出不一致，见实验四）。
 设计与边界见 [docs/serving.md](docs/serving.md)。
+
+## 当前复现口径（2026-11）
+
+- 前缀命中：块查询 **1793/1797（99.8%）**，复用 5200 token（100 请求，0.5B）
+- C/A/B p50：**4.4 / 4.4 / 3.6 ms**（B 仅 42 个有效 TTFT 样本，不能当严格对比）
+- KV 量化：12288 → 6144 B/token（-50%）；短样本 digest 一致，100 请求会分叉
+- 抢占：8 块池 self **6/6、抢占 4 次**；victim 2/6
+- 内存写入：73.44 → 25.94 MB（-64.7%）
+
+> 下文 8.1/7.0/4.6ms、4/6、9 次是早期版本（取消策略）的历史数据，保留用于对照。
+
+## KV 量化（`--kv-type=f16|q8_0|q4_0`）
+
+只改 KV 的存储精度，权重仍是模型文件里的 Q4：q8_0 每元素 1 字节（fp16 的一半），
+q4_0 约 0.5 字节。`ModelConfig::KvBytesPerToken()` 会同步调整，块池容量/预算估算保持一致。
+
+实测（Qwen2.5-0.5B Q4_K_M，2 请求 / max_new=2 / --no-reuse）：
+
+| kv-type | kv_bytes_per_token | token_digest | TTFT p50 |
+|---|---|---|---|
+| f16 | 12288 | r1/r2 一致 | 8.5 ms |
+| q8_0 | 6144（-50%） | r1/r2 一致 | 9.4 ms |
+
+边界：样本小（2 请求、短 prompt），只能证明"可运行且本次输出一致"；
+长上下文/大批量下的精度差异需要用 `--verify-reuse` 或更大样本单独测，不能外推。
+
+## running 预留（避免 decode 扩块被新请求抢走）
+
+`SimulationLoop` 在调度前先看每个 running 请求"下一步 decode 是否跨块"
+（`IBlockSpaceManager::NeedsBlockForNextToken`）；需要则从预算里预留 1 块，
+再拿剩余预算接纳 waiting。`BlockBudget::reserved_for_running` 记录预留数。
+
+- 收益：decode 不会因为新请求占满池子而 `AppendToken` 失败、触发抢占抖动。
+- 边界：只预留"跨块的那一步"；若空闲块少于预留数，仍走抢占兜底。
+- 测试：`tests/test_running_reservation.cpp`（预留时拒绝大请求、不预留时准入）。
 
 ## 30 秒版
 
@@ -474,7 +474,7 @@ block table 故意打乱（例如 `7 5 4 0`），两版 attention 输出完全�
 
 ## 工程化补强（第二轮，2026-11-10）
 
-针对"面试官会不满的六个点"逐项处理，每项都有数据或可执行验证：
+六个常见质疑逐项处理，每项都有数据或可执行验证：
 
 | # | 问题 | 处理 | 结果 |
 |---|---|---|---|
@@ -533,7 +533,7 @@ kv_cell_demo 是独立演示，不参与主链路。
 
 ## 修复记录（2026-11-01）
 
-这一节是给面试用的：每条都是"发现了什么 → 为什么测试没抓到 → 怎么修 → 数字怎么变"。
+这一节是给说明：每条都是"发现了什么 → 为什么测试没抓到 → 怎么修 → 数字怎么变"。
 
 ### 1. 每个请求的 Prefill 被执行两次
 
@@ -599,7 +599,7 @@ kv_cell_demo 是独立演示，不参与主链路。
 - **结论**：能力本身在 dense 模型上成立，但**本机没有 dense 模型，收益未实测**。
   这一条宁可不写数字，也不拿错的 KV 换好看的 TTFT。
 
-## 设计边界（面试重点）
+## 设计边界
 
 ### 1. PagedBlockManager 是控制平面，不是数据平面
 

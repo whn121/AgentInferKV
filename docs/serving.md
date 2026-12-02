@@ -68,7 +68,7 @@ curl -s http://127.0.0.1:18081/healthz
 | `serving_prefix_reused_tokens` | 执行层 seq_cp 复用的 token 数（需 `--kv-reuse`，默认关） |
 | `serving_kv_bytes_per_token` | 模型真实 KV 占用 |
 
-## 5. 已知边界（面试主动说）
+## 5. 已知边界
 
 1. **单 worker**：并发是排队，不是并行；
 2. **无流式**：一次性返回整段文本，SSE 是下一阶段；
