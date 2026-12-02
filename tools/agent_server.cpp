@@ -1,13 +1,8 @@
-// 最小 Agent：TOOL/ANSWER 两行协议，最多 3 轮，返回 trace。
-// 注意：0.5B 模型不按格式输出，要用 4B。
+// Agent 进程：不加载模型，通过 HTTP 调推理服务（serving_real）拿生成结果。
+// 职责只有两件：工具选择 + 循环；模型与 KV 管理都在服务那一侧。
+//
+// 依赖：先起 serving（./scripts/serve.sh），再起本进程（./scripts/agent.sh）。
 
-#include "FCFSScheduler.h"
-#include "Interfaces.h"
-#include "LlamaCppExecutor.h"
-#include "ModelConfig.h"
-#include "PagedBlockManager.h"
-#include "PrefixCache.h"
-#include "SimulationLoop.h"
 #include "doc_retriever.h"
 
 #include <algorithm>
@@ -18,13 +13,114 @@
 #include <netinet/in.h>
 #include <string>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <vector>
 
-using namespace agentinferkv;
-
 namespace
 {
+    // ---------- 极简 HTTP 客户端（只够调 /v1/completions） ----------
+    struct HttpResponse
+    {
+        bool ok = false;
+        std::string body;
+    };
+
+    HttpResponse HttpPost(const std::string& host, int port, const std::string& path, const std::string& body)
+    {
+        HttpResponse r;
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return r;
+
+        timeval tv{};
+        tv.tv_sec = 300;                       // 4B 模型首包可能比较慢
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        ::inet_pton(AF_INET, host.c_str(), &addr.sin_addr);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+        {
+            ::close(fd);
+            return r;
+        }
+
+        char head[256];
+        std::snprintf(head, sizeof(head),
+            "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
+            "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+            path.c_str(), host.c_str(), body.size());
+        std::string req = head + body;
+        std::size_t off = 0;
+        while (off < req.size())
+        {
+            const ssize_t n = ::send(fd, req.data() + off, req.size() - off, 0);
+            if (n <= 0) { ::close(fd); return r; }
+            off += static_cast<std::size_t>(n);
+        }
+
+        std::string raw;
+        char buf[4096];
+        for (;;)
+        {
+            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            raw.append(buf, static_cast<std::size_t>(n));
+        }
+        ::close(fd);
+
+        const auto he = raw.find("\r\n\r\n");
+        if (he == std::string::npos) return r;
+        r.ok = true;
+        r.body = raw.substr(he + 4);
+        return r;
+    }
+
+    // ---------- 取 JSON 里的字符串字段（够用即可） ----------
+    std::string JsonStr(const std::string& b, const char* key)
+    {
+        const std::string n = std::string("\"") + key + "\"";
+        auto p = b.find(n);
+        if (p == std::string::npos) return "";
+        p = b.find(':', p);
+        if (p == std::string::npos) return "";
+        p = b.find('"', p);
+        if (p == std::string::npos) return "";
+        std::string out;
+        for (std::size_t i = p + 1; i < b.size(); ++i)
+        {
+            const char c = b[i];
+            if (c == '\\' && i + 1 < b.size())
+            {
+                const char nx = b[++i];
+                if (nx == 'n') out += '\n';
+                else if (nx == 't') out += '\t';
+                else if (nx == '"') out += '"';
+                else if (nx == '\\') out += '\\';
+                else out += nx;
+                continue;
+            }
+            if (c == '"') break;
+            out += c;
+        }
+        return out;
+    }
+
+    std::string JsonEsc(const std::string& s)
+    {
+        std::string o;
+        for (char c : s)
+        {
+            if (c == '"' || c == '\\') { o += '\\'; o += c; }
+            else if (c == '\n') o += "\\n";
+            else if (static_cast<unsigned char>(c) < 0x20) o += ' ';
+            else o += c;
+        }
+        return o;
+    }
+
+    // ---------- 工具 ----------
     struct ToolResult { bool ok = false; std::string text; };
 
     ToolResult CallTool(docsearch::Retriever& store, const std::string& name,
@@ -50,10 +146,29 @@ namespace
         return {false, "未知工具: " + name};
     }
 
+    // ---------- 解析模型输出的一行 ----------
     struct Step { bool is_tool = false; std::string tool; std::vector<std::string> args; std::string answer; };
 
-    Step Parse(const std::string& text)
+    Step Parse(const std::string& raw)
     {
+        // 推理模型会先输出 <think>...</think>，丢掉再解析
+        std::string text = raw;
+        const auto close = text.find("</think>");
+        if (close != std::string::npos) text = text.substr(close + 8);
+        const auto open = text.find("<think>");
+        if (open != std::string::npos) text = text.substr(0, open);
+
+        // 推理模型有时把结论写在 think 里，剥离后为空：回退到全文里找最后一条指令
+        if (text.find("TOOL:") == std::string::npos && text.find("ANSWER:") == std::string::npos)
+        {
+            const auto last_t = raw.rfind("TOOL:");
+            const auto last_a = raw.rfind("ANSWER:");
+            if (last_t != std::string::npos && (last_a == std::string::npos || last_t > last_a))
+                text = raw.substr(last_t);
+            else if (last_a != std::string::npos)
+                text = raw.substr(last_a);
+        }
+
         Step s;
         const auto t = text.find("TOOL:");
         const auto a = text.find("ANSWER:");
@@ -77,107 +192,63 @@ namespace
                 return s;
             }
         }
-        s.answer = (a != std::string::npos) ? text.substr(a + 7) : text;   // 不按格式就直接当回答
+        s.answer = (a != std::string::npos) ? text.substr(a + 7) : text;
         return s;
     }
 
-    std::string FindString(const std::string& b, const char* k)
-    {
-        const std::string n = std::string("\"") + k + "\"";
-        auto p = b.find(n); if (p == std::string::npos) return "";
-        p = b.find(':', p); if (p == std::string::npos) return "";
-        p = b.find('"', p); if (p == std::string::npos) return "";
-        auto q = b.find('"', p + 1); if (q == std::string::npos) return "";
-        return b.substr(p + 1, q - p - 1);
-    }
-
-    std::string Esc(const std::string& s)
-    {
-        std::string o;
-        for (char c : s)
-        {
-            if (c == '"' || c == '\\') { o += '\\'; o += c; }
-            else if (c == '\n') o += "\\n";
-            else if (static_cast<unsigned char>(c) < 0x20) o += ' ';
-            else o += c;
-        }
-        return o;
-    }
-
-    void SendAll(int fd, const std::string& s)
-    {
-        std::size_t off = 0;
-        while (off < s.size())
-        {
-            const ssize_t n = ::send(fd, s.data() + off, s.size() - off, 0);
-            if (n <= 0) return;
-            off += static_cast<std::size_t>(n);
-        }
-    }
-
-    std::string ReadRequest(int fd)
-    {
-        std::string raw; char buf[4096];
-        for (;;)
-        {
-            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            raw.append(buf, static_cast<std::size_t>(n));
-            if (raw.find("\r\n\r\n") != std::string::npos) break;
-        }
-        const auto p = raw.find("Content-Length:");
-        if (p == std::string::npos) return raw;
-        const int want = std::atoi(raw.c_str() + p + 15);
-        const auto he = raw.find("\r\n\r\n");
-        if (he == std::string::npos) return raw;
-        while (static_cast<int>(raw.size() - (he + 4)) < want)
-        {
-            const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-            if (n <= 0) break;
-            raw.append(buf, static_cast<std::size_t>(n));
-        }
-        return raw;
-    }
-
     const char* kToolDoc =
-        "工具：\n"
-        "1. search_docs(查询词)：检索项目文档\n"
-        "2. calc_kv_bytes(layers, kv_heads, head_dim, bytes_per_elem)：算每 token KV 字节\n"
-        "输出一行：TOOL:工具名(参数) 或 ANSWER:回答\n"
-        "例：问\"qwen2.5-0.5b 每 token KV 多少字节\"（24 层/2 头/64 维/fp16）→ TOOL:calc_kv_bytes(24,2,64,2)\n";
+        "可用工具只有两个：\n"
+        "1. search_docs(查询词)\n"
+        "2. calc_kv_bytes(layers, kv_heads, head_dim, bytes_per_elem)\n"
+        "\n"
+        "只输出一行，二选一：\n"
+        "TOOL:具体工具名(具体参数)\n"
+        "ANSWER:回答内容\n"
+        "\n"
+        "示例：\n"
+        "问：qwen2.5-0.5b 每 token KV 多少字节（24 层/2 头/64 维/fp16）\n"
+        "TOOL:calc_kv_bytes(24,2,64,2)\n"
+        "问：块表是做什么的\n"
+        "TOOL:search_docs(块表)\n"
+        "注意：不要输出 tool_name、参数1 这类占位符；不要写思考过程，直接给一行结果。\n";
+
+    const char* kFind = "{\"prompt\":\"";
+    const char* kMid = "\",\"max_tokens\":";
 }  // namespace
 
 int main(int argc, char** argv)
 {
-    if (argc < 2)
-    {
-        std::fprintf(stderr, "Usage: %s <model.gguf> [port] [--docs=DIR] [--ctx=N] [--blocks=N] [--rounds=3]\n", argv[0]);
-        return 1;
-    }
-
-    const std::string model_path = argv[1];
-    int port = 18083, n_ctx = 4096, num_blocks = 256, rounds_max = 3;
+    std::string host = "127.0.0.1";
+    int upstream_port = 18081;
+    int port = 18083;
+    int rounds_max = 3;
     std::string docs = "docs";
-    for (int i = 2; i < argc; ++i)
+
+    for (int i = 1; i < argc; ++i)
     {
-        if (argv[i][0] != '-') { port = std::atoi(argv[i]); continue; }
+        if (std::strncmp(argv[i], "--upstream=", 11) == 0)
+        {
+            std::string s = argv[i] + 11;          // host:port
+            const auto c = s.find(':');
+            if (c != std::string::npos) { host = s.substr(0, c); upstream_port = std::atoi(s.c_str() + c + 1); }
+        }
         if (std::strncmp(argv[i], "--docs=", 7) == 0) docs = argv[i] + 7;
-        if (std::strncmp(argv[i], "--ctx=", 6) == 0) n_ctx = std::atoi(argv[i] + 6);
-        if (std::strncmp(argv[i], "--blocks=", 9) == 0) num_blocks = std::atoi(argv[i] + 9);
         if (std::strncmp(argv[i], "--rounds=", 9) == 0) rounds_max = std::atoi(argv[i] + 9);
+        if (std::strncmp(argv[i], "--port=", 7) == 0) port = std::atoi(argv[i] + 7);
     }
 
     docsearch::Retriever store;
     store.LoadDir(docs);
 
-    LlamaCppExecutor exec(model_path, 99, n_ctx, 2, "f16");
-    ModelConfig config;
-    config.num_layers = exec.NumLayers();
-    config.num_kv_heads = exec.NumKvHeads();
-    config.head_dim = exec.HeadDim();
-    config.dtype_bytes = 2;
-    config.block_size = 16;
-    config.num_blocks = num_blocks;
+    // 起服务前先探一下上游，省得每个请求都超时
+    const auto probe = HttpPost(host, upstream_port, "/v1/completions", "{\"prompt\":\"ping\",\"max_tokens\":1}");
+    if (!probe.ok)
+    {
+        std::fprintf(stderr, "[agent] upstream %s:%d 不可用，先跑 ./scripts/serve.sh\n",
+                     host.c_str(), upstream_port);
+        return 1;
+    }
+    std::fprintf(stderr, "[agent] upstream %s:%d ok\n", host.c_str(), upstream_port);
 
     int sock = ::socket(AF_INET, SOCK_STREAM, 0);
     int one = 1;
@@ -190,18 +261,26 @@ int main(int argc, char** argv)
     ::listen(sock, 8);
     std::fprintf(stderr, "[agent] http://127.0.0.1:%d/v1/agent\n", port);
 
-    uint64_t next_id = 1;
     for (;;)
     {
         const int c = ::accept(sock, nullptr, nullptr);
         if (c < 0) continue;
-        const std::string raw = ReadRequest(c);
+
+        std::string raw;
+        char buf[4096];
+        for (;;)
+        {
+            const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+            if (n <= 0) break;
+            raw.append(buf, static_cast<std::size_t>(n));
+            if (raw.find("\r\n\r\n") != std::string::npos) break;
+        }
         const auto he = raw.find("\r\n\r\n");
         const std::string head = raw.substr(0, he == std::string::npos ? raw.size() : he);
         const std::string body = he == std::string::npos ? "" : raw.substr(he + 4);
 
         std::string resp;
-        const std::string q = (head.rfind("POST /v1/agent", 0) == 0) ? FindString(body, "question") : "";
+        const std::string q = (head.rfind("POST /v1/agent", 0) == 0) ? JsonStr(body, "question") : "";
         if (q.empty())
         {
             resp = "{\"error\":\"missing question\"}\n";
@@ -211,24 +290,15 @@ int main(int argc, char** argv)
             std::string trace = "[";
             std::string convo = std::string(kToolDoc) + "\n";
             std::string answer;
+            std::string last_obs;   // 兜底：模型回答不合格时用最后一条工具结果
 
             for (int round = 0; round < rounds_max; ++round)
             {
                 const std::string prompt = convo + "问题：" + q + "\n下一步：";
-                Request r;
-                r.id = next_id++;
-                r.max_new_tokens = 64;
-                r.prompt_text = prompt;
-                r.prompt_tokens = exec.TokenizeText(prompt);
-
-                FCFSScheduler sched;
-                PagedBlockManager mgr(config);
-                PrefixCache cache(&mgr, 0);
-                std::vector<Request> reqs; reqs.push_back(std::move(r));
-                SimulationLoop loop(config, sched, mgr, exec, &cache);
-                auto result = loop.Run(std::move(reqs));
-                const RequestId fid = result.completed.empty() ? 0 : result.completed.front().id;
-                const Step st = Parse(exec.DetokenizeTokens(exec.GeneratedTokens(fid)));
+                const std::string req = std::string(kFind) + JsonEsc(prompt) + kMid + "256}";
+                const auto up = HttpPost(host, upstream_port, "/v1/completions", req);
+                const std::string out = up.ok ? JsonStr(up.body, "text") : "";
+                const Step st = Parse(out);
 
                 if (trace.size() > 1) trace += ",";
                 if (!st.is_tool)
@@ -239,21 +309,35 @@ int main(int argc, char** argv)
                 }
 
                 const auto tr = CallTool(store, st.tool, st.args);
-                trace += "{\"round\":" + std::to_string(round) + ",\"tool\":\"" + Esc(st.tool) +
+                trace += "{\"round\":" + std::to_string(round) + ",\"tool\":\"" + JsonEsc(st.tool) +
                          "\",\"ok\":" + (tr.ok ? "true" : "false") + "}";
                 convo += "问题：" + q + "\n已调用 " + st.tool + "，观察：\n" + tr.text + "\n";
-                answer = tr.text;   // 兜底：到轮次上限就用最后一次观察
+                last_obs = tr.text;
+                answer = tr.text;
             }
             trace += "]";
-            resp = "{\"answer\":\"" + Esc(answer) + "\",\"trace\":" + trace + "}\n";
+
+            // 小模型会回显 prompt，答案只取首行；首行为空或太长就用最后一条观察
+            const auto nl = answer.find('\n');
+            std::string final_answer = (nl == std::string::npos) ? answer : answer.substr(0, nl);
+            if (final_answer.size() < 2 || final_answer.size() > 200)
+                final_answer = last_obs.empty() ? final_answer : last_obs;
+
+            resp = "{\"answer\":\"" + JsonEsc(final_answer) + "\",\"trace\":" + trace + "}\n";
         }
 
         char header[192];
         std::snprintf(header, sizeof(header),
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
             "Connection: close\r\n\r\n", resp.size());
-        SendAll(c, header);
-        SendAll(c, resp);
+        std::size_t off = 0;
+        std::string all = std::string(header) + resp;
+        while (off < all.size())
+        {
+            const ssize_t n = ::send(c, all.data() + off, all.size() - off, 0);
+            if (n <= 0) break;
+            off += static_cast<std::size_t>(n);
+        }
         ::close(c);
     }
 }

@@ -55,6 +55,12 @@ add_executable(agentinferkv_paged_attn_ref tools/paged_attention_ref.cpp)
 add_executable(agentinferkv_prefix_scan tools/prefix_scan.cpp)
 target_link_libraries(agentinferkv_prefix_scan PRIVATE agentinferkv_core)
 
+# Agent：通过 HTTP 调用推理服务，本身不加载模型
+add_executable(agentinferkv_agent tools/agent_server.cpp)
+target_link_libraries(agentinferkv_agent PRIVATE agentinferkv_core)
+target_include_directories(agentinferkv_agent PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+
+
 # 最小 HTTP 服务（把外部请求接到控制面）
 target_link_libraries(agentinferkv_kvcell_demo PRIVATE agentinferkv_core)
 target_link_libraries(agentinferkv_experiment1 PRIVATE agentinferkv_core)
@@ -133,15 +139,6 @@ if(USE_LLAMA_CPP)
   add_executable(agentinferkv_serving tools/serving_real.cpp)
   target_link_libraries(agentinferkv_serving PRIVATE agentinferkv_llama)
   set_target_properties(agentinferkv_serving PROPERTIES
-    BUILD_RPATH   "${LLAMA_ROOT}/build/bin"
-    INSTALL_RPATH "${LLAMA_ROOT}/build/bin"
-  )
-
-  # 最小 Agent：工具注册 + 多轮循环（选工具 → 执行 → 观察 → 再决定）
-  add_executable(agentinferkv_agent tools/agent_server.cpp)
-  target_link_libraries(agentinferkv_agent PRIVATE agentinferkv_llama)
-  target_include_directories(agentinferkv_agent PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
-  set_target_properties(agentinferkv_agent PROPERTIES
     BUILD_RPATH   "${LLAMA_ROOT}/build/bin"
     INSTALL_RPATH "${LLAMA_ROOT}/build/bin"
   )
