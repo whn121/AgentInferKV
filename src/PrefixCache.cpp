@@ -156,6 +156,12 @@ namespace agentinferkv
         }
     }
 
+    bool PrefixCache::EvictOneForPressure()
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        return EvictOne();
+    }
+
     void PrefixCache::Trim()
     {
         std::lock_guard<std::mutex> lk(mu_);

@@ -38,6 +38,16 @@ add_executable(agentinferkv_kvcell_demo tools/kv_cell_demo.cpp)
 add_executable(agentinferkv_cell_demo src/experiment6.cpp)
 target_link_libraries(agentinferkv_cell_demo PRIVATE agentinferkv_core)
 
+add_executable(agentinferkv_pressure_demo tools/pressure_demo.cpp)
+target_link_libraries(agentinferkv_pressure_demo PRIVATE agentinferkv_core)
+
+add_executable(agentinferkv_chunk_demo tools/chunk_demo.cpp)
+target_link_libraries(agentinferkv_chunk_demo PRIVATE agentinferkv_core)
+
+# 对照实验矩阵：缓存/批模式/抢占/池大小
+add_executable(agentinferkv_ablation tools/ablation_matrix.cpp)
+target_link_libraries(agentinferkv_ablation PRIVATE agentinferkv_core)
+
 # 分页 KV 的 attention 参考实现：证明 block table 参与访存（面试可画）
 add_executable(agentinferkv_paged_attn_ref tools/paged_attention_ref.cpp)
 
@@ -120,6 +130,14 @@ if(USE_LLAMA_CPP)
 
   add_executable(agentinferkv_demo_real src/main_real.cpp)
   target_link_libraries(agentinferkv_demo_real PRIVATE agentinferkv_llama)
+
+  # 服务化入口（P0）：HTTP + 真实模型执行。模型只加载一次，控制面状态跨请求保留。
+  add_executable(agentinferkv_serving tools/serving_real.cpp)
+  target_link_libraries(agentinferkv_serving PRIVATE agentinferkv_llama)
+  set_target_properties(agentinferkv_serving PROPERTIES
+    BUILD_RPATH   "${LLAMA_ROOT}/build/bin"
+    INSTALL_RPATH "${LLAMA_ROOT}/build/bin"
+  )
 
   # 标定工具：真实 GPU 上测 Prefill/Decode 耗时，供 SimulatedExecutor 拟合
   add_executable(agentinferkv_calibrate tools/calibrate_executor.cpp)

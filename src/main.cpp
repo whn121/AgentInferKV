@@ -65,10 +65,10 @@ static void RunOnce(const char* label, const ModelConfig& config, const Executor
     const bool ok = (accounted == config.num_blocks);
     const double hit_pct = cache.TotalQueries() > 0
         ? 100.0 * static_cast<double>(cache.TotalHits()) / cache.TotalQueries() : 0.0;
-    std::printf("%-28s prefill=%d cached=%d hit=%.0f%% p50=%.1fms peak=%d evict=%zu ok=%d\n",
+    std::printf("%-28s prefill=%d cached=%d hit=%.0f%% p50=%.1fms avg=%.1fms peak=%d evict=%zu ok=%d\n",
                 label, total_prefill_tokens, total_cached,
-                hit_pct, result.ttft_p50 * 1000.0, result.peak_blocks_in_use,
-                cache.EvictedBlocks(), ok ? 1 : 0);
+                hit_pct, result.ttft_p50 * 1000.0, avg_ttft * 1000.0,
+                result.peak_blocks_in_use, cache.EvictedBlocks(), ok ? 1 : 0);
 }
 
 int main(int argc, char** argv)

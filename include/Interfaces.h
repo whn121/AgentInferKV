@@ -44,6 +44,7 @@ namespace agentinferkv
         int generated_tokens = 0;                    // 已生成的token数
         std::string prompt_text;     // 真实文本LlamaCppExecutor 用它 tokenize
         int cached_prefix_len = 0;   // 命中的前缀 token 数, Prefill 时跳过
+        int prefilled_tokens = 0;    // 已 prefill 到的位置（chunked prefill 用）
 
         double first_token_time = -1.0;              // 首个 token 产出时刻，-1 表示未产出
         double finish_time = -1.0;                   // DONE/CANCELLED 时刻，-1 表示未结束
@@ -213,6 +214,14 @@ namespace agentinferkv
         // 按【token 序列】做 prefill：用于"保留进度"的重算
         // （被抢占时把 prompt + 已生成 token 一起重新 prefill，输出不丢）。
         // 默认实现回退到 Prefill（忽略 tokens），真实执行器需要重写。
+        // 分片 prefill：只计算 [start, start+count) 这段 token 的 KV。
+        // 默认实现退化为整段 Prefill（保持旧行为）；模拟执行器会override。
+        virtual double PrefillChunk(const Request& req, const BlockTableView& view,
+                                    int /*start*/, int /*count*/)
+        {
+            return Prefill(req, view);
+        }
+
         virtual double PrefillTokens(const Request& req, const std::vector<int32_t>& tokens)
         {
             (void)tokens;

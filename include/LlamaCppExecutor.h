@@ -40,6 +40,9 @@ namespace agentinferkv
         // 供 main_real 填 prompt_tokens，保证 PrefixCache 匹配和真实 Prefill 用同一套 token。
         std::vector<int32_t> TokenizeText(const std::string& text) const;
 
+        // token → 文本。服务化接口要把生成结果返回给客户端，必须能反解。
+        std::string DetokenizeTokens(const std::vector<int32_t>& tokens) const;
+
         // ── 跨请求 KV 复用 ──
         // Prefill 成功后把该请求的 seq 登记为"前缀源"（按 chunk_tokens 对齐，
         // 默认 16，与 PrefixCache 的 block_size 一致）。后续请求命中相同前缀时，

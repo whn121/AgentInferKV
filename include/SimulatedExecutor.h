@@ -47,6 +47,10 @@ namespace agentinferkv
         // view 参数当前未使用，保留是为了未来接真实 Executor 时签名不变。
         double Prefill(const Request& req, const BlockTableView& view) override;
 
+        // 分片 prefill：成本按本次 count 计，base 只在第一片收
+        double PrefillChunk(const Request& req, const BlockTableView& view,
+                            int start, int count) override;
+
         // 按 token 序列 prefill（保留进度重算用）：成本只取决于 token 数
         double PrefillTokens(const Request& req, const std::vector<int32_t>& tokens) override;
 

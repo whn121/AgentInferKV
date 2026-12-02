@@ -16,6 +16,7 @@ namespace agentinferkv
         int max_concurrent = 0;           // 峰值并发运行请求数
         int peak_blocks_in_use = 0;       // 峰值占用物理块数（碎片对比用）
         int preempted = 0;                // recompute 抢占次数（块不足时重排队的次数）
+        int cache_evictions = 0;          // 块不足时主动回收的缓存块数（offload 的 GPU 侧）
         // 指标：TTFT/TPOT 分位数与吞吐（completed / sim_time）
         double ttft_p50 = 0.0, ttft_p95 = 0.0, ttft_p99 = 0.0;
         double tpot_p50 = 0.0, tpot_p95 = 0.0, tpot_p99 = 0.0;
@@ -47,6 +48,12 @@ namespace agentinferkv
         //   Sync              —— 整批等最慢的那个（静态 batch 的效果，用来做对照）。
         void SetDecodeSyncBatch(bool on) { decode_sync_batch_ = on; }
 
+        // chunked prefill：每次事件只 prefill 一段 token（0 = 关闭，保持整段 prefill）
+        void SetChunkPrefill(int tokens) { chunk_tokens_ = tokens > 0 ? tokens : 0; }
+
+        // 块不足时先回收缓存块（而不是直接抢占/取消）
+        void SetCachePressureEviction(bool on) { cache_pressure_evict_ = on; }
+
         // 跑完整个trace, 返回结果 调用后 block_mgr 应该回到初始空闲状态
         SimulationResult Run(std::vector<Request> requests);
 
@@ -58,5 +65,7 @@ namespace agentinferkv
         PrefixCache* prefix_cache_;
         PreemptPolicy preempt_policy_ = PreemptPolicy::Self;
         bool decode_sync_batch_ = false;
+        int chunk_tokens_ = 0;
+        bool cache_pressure_evict_ = false;
     };
 }

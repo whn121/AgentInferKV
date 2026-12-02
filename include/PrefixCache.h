@@ -76,6 +76,10 @@ namespace agentinferkv
         // Insert 时也会尝试淘汰，但如果当时所有叶子都被活跃请求引用，就会暂时超额。
         void Trim();
 
+        // 块不足时主动回收一个缓存块（仍只回收“叶子 + 无活跃引用”）。
+        // 返回 true 表示确实回收了一块，块已回 GPU 池。
+        bool EvictOneForPressure();
+
     private:
         struct Node
         {

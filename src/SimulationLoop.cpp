@@ -69,6 +69,7 @@ namespace agentinferkv
         std::vector<Request> requeue;                 // 被抢占后重新排队的请求
         std::unordered_map<RequestId, int> preempt_count;
         int preempted_total = 0;
+        int cache_evictions = 0;
         double sim_time = 0;
         int max_concurrent = 0;
         int peak_blocks = 0;
@@ -105,6 +106,20 @@ namespace agentinferkv
                 sim_time = next_time;
             }
 
+            // 低水位回收缓存：块快用完时，先把缓存里"没人用"的块还回池子。
+            // 不这样做的话，缓存会把池子吃满 → 新请求准入失败 → 只能抢占或取消。
+            if (cache_pressure_evict_ && prefix_cache_ != nullptr)
+            {
+                const int watermark = config_.num_blocks / 8;
+                int guard = 0;
+                while (block_mgr_.NumFreeBlocks() < watermark && guard < 8 &&
+                       prefix_cache_->EvictOneForPressure())
+                {
+                    ++guard;
+                    ++cache_evictions;
+                }
+            }
+
             // 第三步, 处理到达事件 (可能同一时刻多个)
             while (next_arrival_idx < requests.size() && requests[next_arrival_idx].arrival_time <= sim_time + kEps)
             {
@@ -122,6 +137,16 @@ namespace agentinferkv
                     if (r.next_event_time > sim_time + kEps) continue;
                     if (r.req.state != RequestState::kPrefill) continue;
 
+                    // 还没喂完：只推进一段，不进 FinishPrefill（不产出第一个 token）
+                    if (chunk_tokens_ > 0 && r.req.prefilled_tokens < r.req.PromptLen())
+                    {
+                        const int remain = r.req.PromptLen() - r.req.prefilled_tokens;
+                        const int chunk = std::min(chunk_tokens_, remain);
+                        const double chunk_cost = executor_.PrefillChunk(r.req, r.view, r.req.prefilled_tokens, chunk);
+                        r.req.prefilled_tokens += chunk;
+                        r.next_event_time = sim_time + (chunk_cost > 0.0 ? chunk_cost : 0.0);
+                        continue;
+                    }
                     r.req.FinishPrefill(sim_time);
                     if (prefix_cache_ != nullptr) 
                     {
@@ -260,6 +285,7 @@ namespace agentinferkv
                         block_mgr_.Free(r.req.id);
 
                         Request again = r.req;
+                        again.prefilled_tokens = 0;   // recompute：从头再算
                         again.state = RequestState::kWaiting;
                         // 保留进度：已生成的 token 不丢，重排后一起 prefill
                         again.resume_ids = executor_.GeneratedTokens(again.id);
@@ -431,7 +457,42 @@ namespace agentinferkv
                     {
                         block_mgr_.ReleaseSharedBlock(bid);
                     }
-                    continue;
+
+                    // 块不足时先回收缓存里"没人用"的块，再重试一次分配。
+                    // 这等价于把缓存占的 GPU 空间先让出来；真正的多级 KV（下沉到 host）
+                    // 还要有 host 池和预取，见 docs/multilevel_kv_design.md。
+                    if (cache_pressure_evict_ && prefix_cache_ != nullptr)
+                    {
+                        int freed = 0;
+                        while (freed < 8 && prefix_cache_->EvictOneForPressure()) ++freed;
+                        cache_evictions += freed;
+                        if (freed > 0)
+                        {
+                            // 重新走一遍匹配（缓存变了，命中的块可能变少）
+                            std::vector<BlockId> retry_prefix;
+                            if (prefix_cache_ != nullptr)
+                            {
+                                auto again = prefix_cache_->MatchAndRetain(it->prompt_tokens, config_.block_size);
+                                retry_prefix = again.matched_blocks;
+                                it->cached_prefix_len = static_cast<int>(retry_prefix.size()) * config_.block_size;
+                            }
+                            view = block_mgr_.Allocate(*it, retry_prefix);
+                            if (view.NumBlocks() == 0)
+                            {
+                                for (BlockId bid : retry_prefix) block_mgr_.ReleaseSharedBlock(bid);
+                                continue;
+                            }
+                            prefix_blocks = retry_prefix;
+                        }
+                        else
+                        {
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        continue;
+                    }
                 }
 
                 it->StartPrefill(sim_time);
@@ -454,9 +515,19 @@ namespace agentinferkv
                     it->generated_tokens = it->resume_tokens;
                     prefill_cost = executor_.PrefillTokens(*it, tokens);
                 }
+                else if (chunk_tokens_ > 0 && it->PromptLen() > it->cached_prefix_len)
+                {
+                    // 分片 prefill：只算第一片，剩下的在后续事件里继续
+                    it->prefilled_tokens = it->cached_prefix_len;
+                    const int remain = it->PromptLen() - it->prefilled_tokens;
+                    const int chunk = std::min(chunk_tokens_, remain);
+                    prefill_cost = executor_.PrefillChunk(*it, view, it->prefilled_tokens, chunk);
+                    it->prefilled_tokens += chunk;
+                }
                 else
                 {
                     prefill_cost = executor_.Prefill(*it, view);
+                    it->prefilled_tokens = it->PromptLen();
                 }
 
                 RunningRequest rr;
@@ -498,6 +569,7 @@ namespace agentinferkv
         result.completed = std::move(completed);
         result.total_sim_time = sim_time;
         result.preempted = preempted_total;
+        result.cache_evictions = cache_evictions;
         result.max_concurrent = max_concurrent;
         result.peak_blocks_in_use = peak_blocks;
 

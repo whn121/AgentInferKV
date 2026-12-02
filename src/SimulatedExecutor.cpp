@@ -23,10 +23,21 @@ namespace agentinferkv
         return cost > 0.0 ? cost : 0.0;
     }
 
+    double SimulatedExecutor::PrefillChunk(const Request& req, const BlockTableView& view,
+                                           int start, int count)
+    {
+        (void)view;
+        if (count <= 0) return 0.0;
+        double cost = config_.per_token_prefill_s * static_cast<double>(count);
+        // 第一片才收固定开销，避免"切片越多越贵"的假象
+        if (start <= req.cached_prefix_len) cost += config_.base_prefill_s;
+        return cost > 0.0 ? cost : 0.0;
+    }
+
     double SimulatedExecutor::Decode(const Request& req, const BlockTableView& view) 
     {
         (void)view;
-        (void)req;  // Decode 每步只生成 1 个 token，和 prompt 长度无关
+        (void)req;  // Decode 每步只生成 1 个 token，和 prompt 长度无关（保持原语义）
         double cost = config_.base_decode_s + config_.per_token_decode_s;
         return cost > 0.0 ? cost : 0.0;
     }

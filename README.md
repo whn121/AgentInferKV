@@ -45,12 +45,40 @@ CUDA 后端用于真实 GPU 执行验证。控制层代码在两种后端下完�
 **项目定位**：控制平面原型，不是完整推理引擎。没有 CUDA kernel、没有真实 KV 张量存储、
 没有跨请求 GPU KV 共享。
 
+## 快速开始：真实推理服务
+
+不用看源码，三条命令打到真实模型上（RTX 4060 8GB 实测）：
+
+```bash
+./scripts/serve.sh                                  # 启动（首次自动构建）
+curl -s -X POST localhost:18081/v1/completions      # 需要 body，见下方示例
+curl -s localhost:18081/metrics                     # Prometheus 文本指标
+```
+
+请求示例：
+
+```bash
+curl -s -X POST http://127.0.0.1:18081/v1/completions \
+  -d '{"prompt":"什么是 PagedAttention：","max_tokens":16}'
+```
+
+返回：
+
+```json
+{"completed":1,"tokens":16,"prompt_tokens":5,"ttft_ms":3.5,"wall_ms":65.9,
+ "text":"在处理大规模数据集时，PagedAttention是一种..."}
+```
+
+实测（0.5B / 4060 / WSL2）：**冷启动首次 ttft 67ms，预热后 3–5ms**；4 并发 334ms 全部完成。
+注意：预热收益来自 CUDA graph 与首次 decode 的固定开销，**不是前缀复用**——执行面 seq_cp 复用默认关闭（长前缀下与完整 prefill 输出不一致，见实验四）。
+设计与边界见 [docs/serving.md](docs/serving.md)。
+
 ## 30 秒版
 
 ```bash
 # 只需要 g++ / cmake，不需要 GPU
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-ctest --test-dir build --output-on-failure   # 11 个测试
+ctest --test-dir build --output-on-failure   # 13 个测试
 ./build/agentinferkv_experiment1            # 实验1：Naive vs Paged
 ./build/agentinferkv_demo                   # 实验2：PrefixCache 与 LRU
 ```
@@ -634,7 +662,7 @@ src/        实现
   experiment1.cpp       Naive vs Paged 对比实验
   main.cpp              PrefixCache / LRU 实验
   main_real.cpp         真实 GPU 实验
-tests/      CTest 单元测试（11 个可执行文件）
+tests/      CTest 单元测试（13 个可执行文件）
 run_all_experiments.sh   一键复现全部实验
 ```
 

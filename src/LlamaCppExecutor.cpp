@@ -578,6 +578,29 @@ namespace agentinferkv
         return out;
     }
 
+    std::string LlamaCppExecutor::DetokenizeTokens(const std::vector<int32_t>& tokens) const
+    {
+        std::string out;
+        char buf[256];
+        const llama_vocab* vocab = llama_model_get_vocab(model_);
+        for (int32_t t : tokens)
+        {
+            int n = llama_token_to_piece(vocab, t, buf, sizeof(buf), 0, true);
+            if (n > 0)
+            {
+                out.append(buf, static_cast<std::size_t>(n));
+            }
+            else if (n < 0)
+            {
+                // 缓冲区不够：按返回的负长度重新取一次
+                std::vector<char> big(static_cast<std::size_t>(-n));
+                int m = llama_token_to_piece(vocab, t, big.data(), big.size(), 0, true);
+                if (m > 0) out.append(big.data(), static_cast<std::size_t>(m));
+            }
+        }
+        return out;
+    }
+
     bool LlamaCppExecutor::IsEos(RequestId id) const 
     {
         return eos_set_.count(id) > 0;

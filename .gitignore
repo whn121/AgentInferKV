@@ -1,10 +1,5 @@
-build/
-cmake-build-*/
-*.o
-*.a
-*.so
-.vscode/
-.idea/
-*.swp
-.DS_Store
+build*/
 *.log
+*.gguf
+__pycache__/
+*.pyc

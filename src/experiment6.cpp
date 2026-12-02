@@ -60,6 +60,10 @@ namespace
         auto result = loop.Run(std::move(reqs));
 
         const auto pool = exec.Pool();
+        std::printf("  pool: bytes/block=%zu capacity=%.2fMB peak=%.2fMB\n",
+                    pool->BytesPerBlock(),
+                    static_cast<double>(pool->CapacityBytes()) / (1024.0 * 1024.0),
+                    static_cast<double>(pool->PeakBytes()) / (1024.0 * 1024.0));
         std::printf("%-10s kv=%zu written=%.2fMB hit=%d/%d\n",
                     label,
                     config.KvBytesPerToken(),
