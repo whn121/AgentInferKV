@@ -139,6 +139,14 @@ if(USE_LLAMA_CPP)
     INSTALL_RPATH "${LLAMA_ROOT}/build/bin"
   )
 
+  # 最小 Agent：工具注册 + 多轮循环（选工具 → 执行 → 观察 → 再决定）
+  add_executable(agentinferkv_agent tools/agent_server.cpp)
+  target_link_libraries(agentinferkv_agent PRIVATE agentinferkv_llama)
+  set_target_properties(agentinferkv_agent PROPERTIES
+    BUILD_RPATH   "${LLAMA_ROOT}/build/bin"
+    INSTALL_RPATH "${LLAMA_ROOT}/build/bin"
+  )
+
   # 最小 RAG：文档切块 + BM25 检索 + 调本地模型（复用同一套执行器与调度）
   add_executable(agentinferkv_rag tools/rag_server.cpp)
   target_link_libraries(agentinferkv_rag PRIVATE agentinferkv_llama)
