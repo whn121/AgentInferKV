@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -120,6 +121,16 @@ namespace
         return o;
     }
 
+
+    // 按字节截断会把中文切坏（客户端解析 JSON 直接报错），这里回退到字符边界
+    std::string Utf8Cut(const std::string& s, std::size_t max_bytes)
+    {
+        if (s.size() <= max_bytes) return s;
+        std::size_t n = max_bytes;
+        while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+        return s.substr(0, n);
+    }
+
     // ---------- 工具 ----------
     struct ToolResult { bool ok = false; std::string text; };
 
@@ -133,7 +144,7 @@ namespace
             const auto hits = store.Search(q, 3);
             if (hits.empty()) return {true, "没有检索到相关内容"};
             std::string out;
-            for (auto& h : hits) out += store.At(h.first).text.substr(0, 160) + "\n";
+            for (auto& h : hits) out += Utf8Cut(store.At(h.first).text, 160) + "\n";
             return {true, out};
         }
         if (name == "calc_kv_bytes")
@@ -240,6 +251,10 @@ int main(int argc, char** argv)
     docsearch::Retriever store;
     store.LoadDir(docs);
 
+    // 多轮记忆：session_id -> 最近 3 轮问答。单线程服务，不用锁。
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> sessions;
+
+
     // 起服务前先探一下上游，省得每个请求都超时
     const auto probe = HttpPost(host, upstream_port, "/v1/completions", "{\"prompt\":\"ping\",\"max_tokens\":1}");
     if (!probe.ok)
@@ -280,7 +295,9 @@ int main(int argc, char** argv)
         const std::string body = he == std::string::npos ? "" : raw.substr(he + 4);
 
         std::string resp;
-        const std::string q = (head.rfind("POST /v1/agent", 0) == 0) ? JsonStr(body, "question") : "";
+        const bool is_agent = head.rfind("POST /v1/agent", 0) == 0;
+        const std::string q = is_agent ? JsonStr(body, "question") : "";
+        const std::string session_id = is_agent ? JsonStr(body, "session_id") : "";
         if (q.empty())
         {
             resp = "{\"error\":\"missing question\"}\n";
@@ -289,6 +306,17 @@ int main(int argc, char** argv)
         {
             std::string trace = "[";
             std::string convo = std::string(kToolDoc) + "\n";
+            if (!session_id.empty())
+            {
+                auto it = sessions.find(session_id);
+                if (it != sessions.end())
+                {
+                    convo += "之前的对话：\n";
+                    for (auto& kv : it->second)
+                        convo += "问：" + kv.first + "\n答：" + kv.second + "\n";
+                    convo += "\n";
+                }
+            }
             std::string answer;
             std::string last_obs;   // 兜底：模型回答不合格时用最后一条工具结果
 
@@ -298,9 +326,39 @@ int main(int argc, char** argv)
                 const std::string req = std::string(kFind) + JsonEsc(prompt) + kMid + "256}";
                 const auto up = HttpPost(host, upstream_port, "/v1/completions", req);
                 const std::string out = up.ok ? JsonStr(up.body, "text") : "";
-                const Step st = Parse(out);
+                Step st = Parse(out);
 
                 if (trace.size() > 1) trace += ",";
+                // 模型没给出可用指令时，用关键词兜底（这类小模型指令遵循不稳）
+                if (!st.is_tool && st.answer.find("TOOL:") == std::string::npos)
+                {
+                    const bool wants_calc = q.find("字节") != std::string::npos ||
+                                            q.find("B/token") != std::string::npos;
+                    st.is_tool = true;
+                    st.tool = wants_calc ? "calc_kv_bytes" : "search_docs";
+                    if (wants_calc)
+                    {
+                        // 从问题里抽 4 个数字；抽不到就用 0.5B 的形状
+                        std::vector<long long> nums;
+                        long long cur = 0; bool has = false;
+                        for (char c : q)
+                        {
+                            if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); has = true; }
+                            else if (has) { nums.push_back(cur); cur = 0; has = false; }
+                        }
+                        if (has) nums.push_back(cur);
+                        std::vector<std::string> a;
+                        if (nums.size() >= 4)
+                            for (int k = 0; k < 4; ++k) a.push_back(std::to_string(nums[static_cast<std::size_t>(k)]));
+                        else { a = {"24", "2", "64", "2"}; }
+                        st.args = a;
+                    }
+                    else
+                    {
+                        st.args = {q};
+                    }
+                }
+
                 if (!st.is_tool)
                 {
                     answer = st.answer;
@@ -322,6 +380,13 @@ int main(int argc, char** argv)
             std::string final_answer = (nl == std::string::npos) ? answer : answer.substr(0, nl);
             if (final_answer.size() < 2 || final_answer.size() > 200)
                 final_answer = last_obs.empty() ? final_answer : last_obs;
+
+            if (!session_id.empty())
+            {
+                auto& hist = sessions[session_id];
+                hist.emplace_back(q, final_answer);
+                if (hist.size() > 3) hist.erase(hist.begin());
+            }
 
             resp = "{\"answer\":\"" + JsonEsc(final_answer) + "\",\"trace\":" + trace + "}\n";
         }
