@@ -1,16 +1,6 @@
-// P0：把"真实模型执行"接到 HTTP 入口上，并支持多客户端并发接入。
-//
-// 设计取舍（重要）：
-//   控制面（BlockManager / PrefixCache）不是线程安全的，而且 llama.cpp 的 seq
-//   在多线程下同时 decode 也要额外同步。所以这里采用"并发接入 + 串行执行"：
-//     - 主线程只负责 accept，把连接丢进有界队列；
-//     - 单个 worker 线程按 FIFO 取任务、驱动 SimulationLoop、回包。
-//   这样多客户端是"排队"而不是"并行算"，但排队深度是真实可观测的，
-//   也正好是后面做调度策略（公平性/优先级）的入口。
-//
-// 与 tools/http_server.cpp 的区别：
-//   http_server —— SimulatedExecutor，验证"HTTP → 控制面"链路，不跑 GPU；
-//   本文件      —— LlamaCppExecutor，模型只加载一次，返回真实文本 + 指标。
+// 推理服务：模型加载一次，HTTP 接收请求，有界队列 + 单 worker 串行执行。
+// 并发是排队不是并行：控制面不是线程安全的，别开多 worker。
+// 接口：POST /v1/completions、GET /metrics、GET /healthz。
 
 #include "FCFSScheduler.h"
 #include "Interfaces.h"
