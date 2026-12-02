@@ -194,6 +194,70 @@ namespace
         return std::string(line);
     }
 
+
+    // 从 OpenAI messages 数组里取最后一条 content（够用即可，不引 JSON 库）
+    std::string LastMessageContent(const std::string& body)
+    {
+        const std::string key = "\"content\"";
+        std::string last;
+        std::size_t pos = 0;
+        while ((pos = body.find(key, pos)) != std::string::npos)
+        {
+            auto p = body.find(':', pos);
+            if (p == std::string::npos) break;
+            p = body.find('"', p);
+            if (p == std::string::npos) break;
+            std::string v;
+            for (std::size_t i = p + 1; i < body.size(); ++i)
+            {
+                const char c = body[i];
+                if (c == '\\' && i + 1 < body.size())
+                {
+                    const char nx = body[++i];
+                    if (nx == 'n') v += '\n';
+                    else if (nx == 't') v += '\t';
+                    else if (nx == '"') v += '"';
+                    else v += nx;
+                    continue;
+                }
+                if (c == '"') break;
+                v += c;
+            }
+            last = v;
+            pos = p + 1;
+        }
+        return last;
+    }
+
+
+    std::string ExtractJsonString(const std::string& b, const char* key)
+    {
+        const std::string n = std::string("\"") + key + "\"";
+        auto p = b.find(n);
+        if (p == std::string::npos) return "";
+        p = b.find(':', p);
+        if (p == std::string::npos) return "";
+        p = b.find('"', p);
+        if (p == std::string::npos) return "";
+        std::string out;
+        for (std::size_t i = p + 1; i < b.size(); ++i)
+        {
+            const char c = b[i];
+            if (c == '\\' && i + 1 < b.size())
+            {
+                const char nx = b[++i];
+                if (nx == 'n') out += '\n';
+                else if (nx == 't') out += '\t';
+                else if (nx == '"') out += '"';
+                else out += nx;
+                continue;
+            }
+            if (c == '"') break;
+            out += c;
+        }
+        return out;
+    }
+
     std::string HandleCompletion(ServerState& st, const std::string& body)
     {
         const std::string prompt = FindString(body, "prompt");
@@ -276,6 +340,26 @@ namespace
         else if (head.rfind("POST /v1/completions", 0) == 0)
         {
             SendResponse(fd, HandleCompletion(st, body));
+        }
+        else if (head.rfind("POST /v1/chat/completions", 0) == 0)
+        {
+            // OpenAI 兼容：把 messages 的最后一条当 prompt，返回 choices[0].message.content
+            const std::string prompt = LastMessageContent(body);
+            if (prompt.empty())
+            {
+                SendResponse(fd, "{\"error\":\"missing messages\"}\n", "400 Bad Request");
+            }
+            else
+            {
+                const std::string inner = HandleCompletion(st, "{\"prompt\":\"" + Escape(prompt) + "\"}");
+                // inner 形如 {"completed":1,...,"text":"..."}，取出 text 塞进 OpenAI 结构
+                const std::string text = ExtractJsonString(inner, "text");
+                const std::string resp =
+                    "{\"object\":\"chat.completion\",\"choices\":[{\"index\":0,"
+                    "\"message\":{\"role\":\"assistant\",\"content\":\"" + Escape(text) + "\"},"
+                    "\"finish_reason\":\"stop\"}]}\n";
+                SendResponse(fd, resp);
+            }
         }
         else
         {
@@ -378,7 +462,7 @@ int main(int argc, char** argv)
         return 1;
     }
     ::listen(sock, 16);
-    std::fprintf(stderr, "[serving] listening on http://127.0.0.1:%d  (POST /v1/completions, GET /metrics, GET /healthz)\n", port);
+    std::fprintf(stderr, "[serving] listening on http://127.0.0.1:%d  (POST /v1/completions, POST /v1/chat/completions, GET /metrics, GET /healthz)\n", port);
 
     for (;;)
     {
