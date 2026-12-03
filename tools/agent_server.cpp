@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -255,6 +256,9 @@ namespace
 
 int main(int argc, char** argv)
 {
+    // 客户端探测性连接（连上就关）会让 send 触发 SIGPIPE，默认会杀进程
+    std::signal(SIGPIPE, SIG_IGN);
+
     std::string host = "127.0.0.1";
     int upstream_port = 18081;
     int port = 18083;

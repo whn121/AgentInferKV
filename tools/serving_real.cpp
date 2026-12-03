@@ -14,6 +14,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -371,6 +372,9 @@ namespace
 
 int main(int argc, char** argv)
 {
+    // 客户端探测性连接（连上就关）会让 send 触发 SIGPIPE，默认会杀进程
+    std::signal(SIGPIPE, SIG_IGN);
+
     if (argc < 2)
     {
         std::fprintf(stderr,

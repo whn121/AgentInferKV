@@ -11,6 +11,7 @@
 #include "doc_retriever.h"
 
 #include <arpa/inet.h>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -85,6 +86,9 @@ namespace
 
 int main(int argc, char** argv)
 {
+    // 客户端探测性连接（连上就关）会让 send 触发 SIGPIPE，默认会杀进程
+    std::signal(SIGPIPE, SIG_IGN);
+
     if (argc < 2)
     {
         std::fprintf(stderr, "Usage: %s <model.gguf> [port] [--docs=DIR] [--k=5] [--ctx=N] [--blocks=N]\n", argv[0]);
