@@ -42,6 +42,7 @@ namespace
         std::atomic<uint64_t> wall_ms_sum{0};
         std::atomic<int> queue_depth{0};
         std::atomic<int> queue_rejected{0};
+    std::atomic<int> queue_cap{32};   // 可被管理接口动态调整
         double started_at = 0.0;
     };
     Metrics g_metrics;
@@ -334,6 +335,32 @@ namespace
         {
             SendResponse(fd, HandleMetrics(st), "200 OK", "text/plain; version=0.0.4");
         }
+        else if (head.rfind("GET /admin/config", 0) == 0)
+        {
+            const std::string body_out = "{\"queue_cap\":" +
+                std::to_string(g_metrics.queue_cap.load()) + "}\n";
+            SendResponse(fd, body_out);
+        }
+        else if (head.rfind("POST /admin/config", 0) == 0)
+        {
+            // 只支持改 queue_cap；范围限制在 [1, 1024]，避免被设成 0 卡死
+            const auto p = body.find("\"queue_cap\"");
+            int v = -1;
+            if (p != std::string::npos)
+            {
+                const auto colon = body.find(':', p);
+                if (colon != std::string::npos) v = std::atoi(body.c_str() + colon + 1);
+            }
+            if (v < 1 || v > 1024)
+            {
+                SendResponse(fd, "{\"error\":\"queue_cap out of range\"}\n", "400 Bad Request");
+            }
+            else
+            {
+                g_metrics.queue_cap.store(v);
+                SendResponse(fd, "{\"queue_cap\":" + std::to_string(v) + "}\n");
+            }
+        }
         else if (head.rfind("GET /healthz", 0) == 0)
         {
             SendResponse(fd, "{\"status\":\"ok\"}\n");
@@ -389,7 +416,7 @@ int main(int argc, char** argv)
     int num_blocks = 64;
     int n_ctx = 2048;
     int max_new_limit = 64;
-    int queue_cap = 32;
+    int queue_cap_arg = 32;
 
     for (int i = 2; i < argc; ++i)
     {
@@ -397,7 +424,7 @@ int main(int argc, char** argv)
         if (std::strncmp(argv[i], "--blocks=", 9) == 0) num_blocks = std::atoi(argv[i] + 9);
         if (std::strncmp(argv[i], "--ctx=", 6) == 0) n_ctx = std::atoi(argv[i] + 6);
         if (std::strncmp(argv[i], "--max-new=", 10) == 0) max_new_limit = std::atoi(argv[i] + 10);
-        if (std::strncmp(argv[i], "--queue=", 8) == 0) queue_cap = std::atoi(argv[i] + 8);
+        if (std::strncmp(argv[i], "--queue=", 8) == 0) queue_cap_arg = std::atoi(argv[i] + 8);
     }
 
     // ── 模型只加载一次 ──
@@ -414,8 +441,9 @@ int main(int argc, char** argv)
     std::fprintf(stderr, "[serving] model=%s layers=%d kv_heads=%d head_dim=%d kv/token=%d B\n",
                  model_path.c_str(), config.num_layers, config.num_kv_heads, config.head_dim,
                  config.KvBytesPerToken());
+    g_metrics.queue_cap.store(queue_cap_arg);
     std::fprintf(stderr, "[serving] pool=%d blocks x %d tokens = %d tokens, queue=%d\n",
-                 config.num_blocks, config.block_size, config.TotalTokenCapacity(), queue_cap);
+                 config.num_blocks, config.block_size, config.TotalTokenCapacity(), queue_cap_arg);
 
     FCFSScheduler sched;
     PagedBlockManager mgr(config);
@@ -474,7 +502,7 @@ int main(int argc, char** argv)
         if (client < 0) continue;
 
         std::lock_guard<std::mutex> lock(mu);
-        if (static_cast<int>(jobs.size()) >= queue_cap)
+        if (static_cast<int>(jobs.size()) >= g_metrics.queue_cap.load())
         {
             // 队列满：直接拒绝（背压），让客户端能立刻看到，而不是无限堆积
             g_metrics.queue_rejected.fetch_add(1);
